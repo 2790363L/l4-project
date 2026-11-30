@@ -1,0 +1,416 @@
+/* {m}PK(k) = HPKE seal of m to public key k
+              (info: 'UpdatePathNode' and the provisional GroupContext)
+   {m}sk(X) = X's signature on m
+   Setup: the AS binds each identity X to a signing key (Register_sig).
+          Setup_Group creates the epoch-1 group A, B, C, D:
+          tree1 = tree(Y, tree(X, A, B), tree(_, C, D)), Z blank (the
+          example tree of 4.2). A and B hold X's and Y's keys, C and D
+          only Y's. Nobody holds a key for Z.
+
+   Tree (epoch 1 -> epoch 2 after A removes B):
+
+              Y                        Y'          <- ps sealed to C and to D
+            /   \                    /   \
+           X     _       -->        _     _        <- X stays blank
+          / \   / \                / \   / \
+         A   B C   D              A'  _ C   D
+
+   The Remove blanks B and its direct path X, Y (12.1.3). A's path
+   refills Y only: X's copath child B is blank, so X is filtered out
+   (4.1.2). The resolution of blank Z is [C, D] (4.1.1).
+
+   1. A -> C, D : U, {U, GC1}sk(A), tag2
+
+   where
+     ps    = fresh path secret
+     nkY   = expand(ps, 'node')          cs = expand(ps, 'path')
+     U     = <gid, 1, A, commit, remove: leaf 1, path: leaf_A',
+                 <Y', {ps}PK(lk_C), {ps}PK(lk_D)>>
+             A's commit; leaf_A' has a fresh leaf key, Y' = hpk(nkY)
+     prov  = <gid, 2, th(tree2), cth1>    provisional GroupContext (12.4.1)
+     th    = tree hash, bottom-up (7.8); a blank leaf keeps its index,
+             a blank parent keeps its children's hashes
+     es2   = derived from init1 (epoch 1), cs and GC2
+     tag2  = mac(confirm key of es2, cth2)
+
+   C checks {U, GC1}sk(A), opens the first {ps} with lk_C, derives Y'
+   and compares it with U's, applies the Remove to its own tree and
+   recomputes th and tag2, and checks lk_A' differs from lk_A. D does
+   the same with the second {ps} and lk_D. If D's derived Y' differs,
+   D logs Rejected (Reject_D). B is sent the commit but never processes
+   it, and never deletes its state (V4).
+   Epochs: model %1 = RFC epoch 0, so RFC epoch 1 is %1 %+ %1 (as m1). */ 
+
+theory M2b
+begin
+
+builtins: hashing, signing, natural-numbers
+
+functions: hpk/1, hseal/3, hopen/3, extract/2, expand/3, mac/2, tree/3, getValue/1, getLeft/1, getRight/1
+equations: hopen(sk, info, hseal(hpk(sk), info, m)) = m,
+           getValue(tree(v, l, r)) = v,
+           getLeft(tree(v, l, r)) = l,
+           getRight(tree(v, l, r)) = r
+
+restriction Eq:
+    "All x y #i. Eq(x, y) @ i ==> x = y"
+
+restriction Neq:
+    "All x #i. Neq(x, x) @ i ==> F"
+
+rule Register_sig:
+  [ Fr(~sig) ]
+  --[ Register($X, pk(~sig)) ]->
+  [ !Ltk($X, ~sig), !Cred($X, pk(~sig)), Out(pk(~sig)) ]
+
+restriction one_key_per_identity:
+  "All X pk1 pk2 #reg1 #reg2.
+     Register(X, pk1) @ reg1 & Register(X, pk2) @ reg2 ==> #reg1 = #reg2"
+
+
+/* group starts at RFC epoch 1 (%1 %+ %1). Z is blank (V1, the 4.2
+   example tree), so no member holds a key for it. tree invariant
+   (4.2): A, B get X and Y, C, D only Y. a blank parent hashes 'blank'
+   plus both children's hashes (7.8). B gets !Secrets but no state
+   fact. C and D get separate states because each opens its own ciphertext */
+rule Setup_Group:
+  let leafA = <$A, hpk(~lkA), pk(~sA)>
+      leafB = <$B, hpk(~lkB), pk(~sB)>
+      leafC = <$C, hpk(~lkC), pk(~sC)>
+      leafD = <$D, hpk(~lkD), pk(~sD)>
+      tree1 = tree(hpk(~yk), tree(hpk(~xk), leafA, leafB), tree('blank', leafC, leafD))
+      thA   = h(<'leaf', '0', leafA>)
+      thB   = h(<'leaf', '1', leafB>)
+      thC   = h(<'leaf', '2', leafC>)
+      thD   = h(<'leaf', '3', leafD>)
+      thX   = h(<'parent', hpk(~xk), thA, thB>)
+      thZ   = h(<'parent', 'blank', thC, thD>)
+      th1   = h(<'parent', hpk(~yk), thX, thZ>)
+      GC1   = <~gid, %1 %+ %1, th1, ~cth1>
+  in
+  [ !Ltk($A, ~sA), !Ltk($B, ~sB), !Ltk($C, ~sC), !Ltk($D, ~sD)
+  , Fr(~gid), Fr(~cth1), Fr(~int1), Fr(~init1), Fr(~enc1)
+  , Fr(~lkA), Fr(~lkB), Fr(~lkC), Fr(~lkD), Fr(~xk), Fr(~yk) ]
+  --[ Neq($A, $B), Neq($A, $C), Neq($A, $D)
+    , Neq($B, $C), Neq($B, $D), Neq($C, $D)
+    , Setup(~gid, $A, $B, $C, $D)
+    , GroupKey($A, ~gid, %1 %+ %1, ~enc1), GroupKey($B, ~gid, %1 %+ %1, ~enc1)
+    , GroupKey($C, ~gid, %1 %+ %1, ~enc1), GroupKey($D, ~gid, %1 %+ %1, ~enc1) ]->
+  [ StA1($A, ~gid, tree1, GC1, ~int1, ~init1, ~lkA)
+  , StC1($C, ~gid, tree1, GC1, ~int1, ~init1, ~lkC)
+  , StD1($D, ~gid, tree1, GC1, ~int1, ~init1, ~lkD)
+  , !Secrets($A, ~gid, %1 %+ %1, <~init1, ~enc1, ~lkA, ~xk, ~yk>)
+  , !Secrets($B, ~gid, %1 %+ %1, <~init1, ~enc1, ~lkB, ~xk, ~yk>)
+  , !Secrets($C, ~gid, %1 %+ %1, <~init1, ~enc1, ~lkC, ~yk>)
+  , !Secrets($D, ~gid, %1 %+ %1, <~init1, ~enc1, ~lkD, ~yk>)
+  , Out(<tree1, GC1, ~int1>) ]
+
+
+/* A removes B with a path (12.1.3; 12.4.2 requires a path for a
+   Remove). the Remove blanks B's leaf and its direct path X, Y. X's
+   copath child B is now blank, so X is filtered out and stays blank
+   (4.1.2), and the path is Y only. one fresh ps for Y, nkY and cs one
+   step each (7.4). Y's copath child Z is blank with resolution [C, D]
+   (4.1.1), so ps is sealed to C's leaf key and to D's, in that order
+   (7.5). no truncation, D is still present (12.1.3, 7.7). A keeps no
+   path secret */
+rule Commit_Remove:
+  let leafA   = <$A, hpk(~lkA), pk(~sA)>
+      leafB   = <$B, ekB, pkB>
+      leafC   = <idC, ekC, pkC>
+      leafD   = <idD, ekD, pkD>
+      tree1   = tree(pY1, tree(pX1, leafA, leafB), tree('blank', leafC, leafD))
+      GC1     = <gid, %e, th1, cth1>
+      leafA2  = <$A, hpk(~lkA2), pk(~sA)>
+      nkY     = expand(~ps, 'node', 'empty')
+      cs      = expand(~ps, 'path', 'empty')
+      tree2   = tree(hpk(nkY), tree('blank', leafA2, 'blank'), tree('blank', leafC, leafD))
+      thA2    = h(<'leaf', '0', leafA2>)
+      thB2    = h(<'leaf', '1', 'blank'>)
+      thC     = h(<'leaf', '2', leafC>)
+      thD     = h(<'leaf', '3', leafD>)
+      thX2    = h(<'parent', 'blank', thA2, thB2>)
+      thZ     = h(<'parent', 'blank', thC, thD>)
+      th2     = h(<'parent', hpk(nkY), thX2, thZ>)
+      prov    = <gid, %e %+ %1, th2, cth1>
+      ctC     = hseal(ekC, <'UpdatePathNode', prov>, ~ps)
+      ctD     = hseal(ekD, <'UpdatePathNode', prov>, ~ps)
+      upath   = <leafA2, <hpk(nkY), <ctC, ctD>>>
+      content = <gid, %e, $A, 'commit', <<'remove', '1'>, <'path', upath>>>
+      csig    = sign(<'FramedContentTBS', content, GC1>, ~sA)
+      cth2    = h(<int1, content, csig>)
+      GC2     = <gid, %e %+ %1, th2, cth2>
+      es2     = expand(extract(init1, cs), 'epoch', GC2)
+      tag2    = mac(expand(es2, 'confirm', 'empty'), cth2)
+      enc2    = expand(es2, 'encryption', 'empty')
+  in
+  [ StA1($A, gid, tree1, GC1, int1, init1, ~lkA), !Ltk($A, ~sA)
+  , Fr(~lkA2), Fr(~ps) ]
+  --[ Left($A, gid, %e)
+    , Removed($A, gid, $B, content, GC2, es2)
+    , NodeKey($A, gid, 'Y', nkY)
+    , PathSecrets($A, gid, init1, ~ps)
+    , GroupKey($A, gid, %e %+ %1, enc2) ]->
+  [ !Secrets($A, gid, %e %+ %1, <enc2, ~lkA2, nkY>)
+  , Out(<content, csig, tag2>) ]
+
+
+/* C processes A's Remove (12.4.2).  the first ciphertext must open 
+   with C's leaf key, and Y's key in the UpdatePath must be the one C 
+   derives from ps (7.5), otherwise the rule can't fire. C applies the 
+   Remove itself (tree2), so it only accepts if its tree hash matches A's. 
+   also checks A's signature (with A's key from C's own tree), the 
+   confirmation tag, and that A's leaf key changed. C keeps its leaf key, 
+   nobody replaced it */
+rule Process_C:
+  let leafA   = <$A, ekA, pkA>
+      leafC   = <$C, hpk(~lkC), pkC>
+      tree1   = tree(pY1, tree(pX1, leafA, leafB), tree('blank', leafC, leafD))
+      GC1     = <gid, %e, th1, cth1>
+      leafA2  = <$A, ekA2, pkA>
+      nkY     = expand(ps, 'node', 'empty')
+      cs      = expand(ps, 'path', 'empty')
+      tree2   = tree(hpk(nkY), tree('blank', leafA2, 'blank'), tree('blank', leafC, leafD))
+      thA2    = h(<'leaf', '0', leafA2>)
+      thB2    = h(<'leaf', '1', 'blank'>)
+      thC     = h(<'leaf', '2', leafC>)
+      thD     = h(<'leaf', '3', leafD>)
+      thX2    = h(<'parent', 'blank', thA2, thB2>)
+      thZ     = h(<'parent', 'blank', thC, thD>)
+      th2     = h(<'parent', hpk(nkY), thX2, thZ>)
+      prov    = <gid, %e %+ %1, th2, cth1>
+      ctC     = hseal(hpk(~lkC), <'UpdatePathNode', prov>, ps)
+      upath   = <leafA2, <hpk(nkY), <ctC, ctD>>>
+      content = <gid, %e, $A, 'commit', <<'remove', '1'>, <'path', upath>>>
+      cth2    = h(<int1, content, csig>)
+      GC2     = <gid, %e %+ %1, th2, cth2>
+      es2     = expand(extract(init1, cs), 'epoch', GC2)
+      enc2    = expand(es2, 'encryption', 'empty')
+  in
+  [ StC1($C, gid, tree1, GC1, int1, init1, ~lkC)
+  , In(<content, csig, tag2>) ]
+  --[ Eq(verify(csig, <'FramedContentTBS', content, GC1>, pkA), true)
+    , Eq(tag2, mac(expand(es2, 'confirm', 'empty'), cth2))
+    , Neq(ekA, ekA2)
+    , Left($C, gid, %e)
+    , Processed($C, gid, $A, content, GC2, es2)
+    , GroupKey($C, gid, %e %+ %1, enc2) ]->
+  [ !Secrets($C, gid, %e %+ %1, <enc2, ~lkC, nkY>) ]
+
+
+/* as Process_C, but D opens the second ciphertext with D's leaf key.
+   a separate rule because each receiver finds its ciphertext by its
+   position in the resolution [C, D] and its leaf in a different slot */
+rule Process_D:
+  let leafA   = <$A, ekA, pkA>
+      leafD   = <$D, hpk(~lkD), pkD>
+      tree1   = tree(pY1, tree(pX1, leafA, leafB), tree('blank', leafC, leafD))
+      GC1     = <gid, %e, th1, cth1>
+      leafA2  = <$A, ekA2, pkA>
+      nkY     = expand(ps, 'node', 'empty')
+      cs      = expand(ps, 'path', 'empty')
+      tree2   = tree(hpk(nkY), tree('blank', leafA2, 'blank'), tree('blank', leafC, leafD))
+      thA2    = h(<'leaf', '0', leafA2>)
+      thB2    = h(<'leaf', '1', 'blank'>)
+      thC     = h(<'leaf', '2', leafC>)
+      thD     = h(<'leaf', '3', leafD>)
+      thX2    = h(<'parent', 'blank', thA2, thB2>)
+      thZ     = h(<'parent', 'blank', thC, thD>)
+      th2     = h(<'parent', hpk(nkY), thX2, thZ>)
+      prov    = <gid, %e %+ %1, th2, cth1>
+      ctD     = hseal(hpk(~lkD), <'UpdatePathNode', prov>, ps)
+      upath   = <leafA2, <hpk(nkY), <ctC, ctD>>>
+      content = <gid, %e, $A, 'commit', <<'remove', '1'>, <'path', upath>>>
+      cth2    = h(<int1, content, csig>)
+      GC2     = <gid, %e %+ %1, th2, cth2>
+      es2     = expand(extract(init1, cs), 'epoch', GC2)
+      enc2    = expand(es2, 'encryption', 'empty')
+  in
+  [ StD1($D, gid, tree1, GC1, int1, init1, ~lkD)
+  , In(<content, csig, tag2>) ]
+  --[ Eq(verify(csig, <'FramedContentTBS', content, GC1>, pkA), true)
+    , Eq(tag2, mac(expand(es2, 'confirm', 'empty'), cth2))
+    , Neq(ekA, ekA2)
+    , Left($D, gid, %e)
+    , Processed($D, gid, $A, content, GC2, es2)
+    , GroupKey($D, gid, %e %+ %1, enc2) ]->
+  [ !Secrets($D, gid, %e %+ %1, <enc2, ~lkD, nkY>) ]
+
+/* D rejects (16.12): A's signature is fine and D's ciphertext opens,
+   but the Y key D derives differs from the UpdatePath's (Neq). pubY is
+   the key as sent, so prov matches the one ctD was sealed under. D
+   drops its state and logs Rejected. only D can reject, so the case
+   where C rejects isn't covered */  
+rule Reject_D:
+  let leafA   = <$A, ekA, pkA>
+      leafD   = <$D, hpk(~lkD), pkD>
+      tree1   = tree(pY1, tree(pX1, leafA, leafB), tree('blank', leafC, leafD))
+      GC1     = <gid, %e, th1, cth1>
+      leafA2  = <$A, ekA2, pkA>
+      tree2   = tree(pubY, tree('blank', leafA2, 'blank'), tree('blank', leafC, leafD))
+      thA2    = h(<'leaf', '0', leafA2>)
+      thB2    = h(<'leaf', '1', 'blank'>)
+      thC     = h(<'leaf', '2', leafC>)
+      thD     = h(<'leaf', '3', leafD>)
+      thX2    = h(<'parent', 'blank', thA2, thB2>)
+      thZ     = h(<'parent', 'blank', thC, thD>)
+      th2     = h(<'parent', pubY, thX2, thZ>)
+      prov    = <gid, %e %+ %1, th2, cth1>
+      ctD     = hseal(hpk(~lkD), <'UpdatePathNode', prov>, ps)
+      upath   = <leafA2, <pubY, <ctC, ctD>>>
+      content = <gid, %e, $A, 'commit', <<'remove', '1'>, <'path', upath>>>
+  in
+  [ StD1($D, gid, tree1, GC1, int1, init1, ~lkD)
+  , In(<content, csig, tag2>) ]
+  --[ Eq(verify(csig, <'FramedContentTBS', content, GC1>, pkA), true)
+    , Neq(pubY, hpk(expand(ps, 'node', 'empty')))
+    , Rejected($D, gid, $A, content) ]->
+  [ ]
+
+rule RevSig:
+  [ !Ltk($X, ~sig) ]
+  --[ RevSig($X) ]->
+  [ Out(~sig) ]
+
+rule RevState:
+  [ !Secrets($X, gid, ep, s) ]
+  --[ RevState($X, gid, ep) ]->
+  [ Out(s) ]
+
+tactic: forged_commit
+presort: s
+prio:
+  regex "!KU\( sign\("
+  regex "!KU\( ~s"
+prio:
+  regex "!KU\( ~ps"
+  regex "!KU\( ~init1"
+  regex "!KU\( hseal\("
+  regex "!KU\( mac\("
+  regex "!KU\( expand\("
+  regex "!KU\( extract\("
+
+/* honest run where A removes B and C and D both process
+   the same commit and reach the same GroupContext and epoch secret.
+   sanity check: both copies of ps are usable and no rule is dead, so
+   the all-traces lemmas below can't hold vacuously */
+lemma exec_remove: exists-trace
+  "Ex A B C D gid content GC es #setup #remove #procC #procD.
+       Setup(gid, A, B, C, D) @ setup
+     & Removed(A, gid, B, content, GC, es) @ remove
+     & Processed(C, gid, A, content, GC, es) @ procC
+     & Processed(D, gid, A, content, GC, es) @ procD
+     & not (Ex X #revSig. RevSig(X) @ revSig)
+     & not (Ex X g e #revState. RevState(X, g, e) @ revState)
+     & (All g1 g2 A1 A2 B1 B2 C1 C2 D1 D2 #setup1 #setup2.
+            Setup(g1, A1, B1, C1, D1) @ setup1 & Setup(g2, A2, B2, C2, D2) @ setup2
+            ==> #setup1 = #setup2)"
+
+/* adversary never learns A's path secret unless C's or D's state
+   leaked, in any epoch. A's epoch-2 state isn't an excuse (A keeps no
+   ps), nothing of B's is, no signing key is. reuse as a shortcut so
+   later proofs jump straight to "ps is secret". says nothing about the
+   epoch key itself */
+lemma path_secret_secrecy [reuse]:
+  "All A B C D gid i1 ps #setup #remove.
+       Setup(gid, A, B, C, D) @ setup & PathSecrets(A, gid, i1, ps) @ remove
+     ==> not (Ex #learn. KU(ps) @ learn)
+       | (Ex e #revState. RevState(C, gid, e) @ revState)
+       | (Ex e #revState. RevState(D, gid, e) @ revState)"
+
+/* new root key is known only to the members left below it: never
+   learned unless A's epoch-2 state or C's or D's state leaked. B has
+   just left Y's subtree, so nothing of B's is an excuse (4.2, 16.2).
+   only covers keys from A's honest commit, a forged commit's
+   keys belong to the forger */       
+lemma tree_invariant_root [heuristic={forged_commit}]:
+  "All A B C D gid nk #setup #remove.
+       Setup(gid, A, B, C, D) @ setup & NodeKey(A, gid, 'Y', nk) @ remove
+     ==> not (Ex #learn. K(nk) @ learn)
+       | (Ex #revstate. RevState(A, gid, %1 %+ %1 %+ %1) @ revstate)
+       | (Ex e #revstate. RevState(C, gid, e) @ revstate)
+       | (Ex e #revstate. RevState(D, gid, e) @ revstate)"
+
+
+/* if A removes B, A's epoch-2 group key stays secret even if all of
+   B's state leaks at any time and every signing key leaks, unless A's
+   epoch-2 state or C's or D's state leaked (16.2). says nothing
+   about C's or D's own copy of the key, or about KeyPackage reuse */
+lemma removal_security:
+  "All A B C D gid content GC es k #setup #remove.
+       Setup(gid, A, B, C, D) @ setup
+     & Removed(A, gid, B, content, GC, es) @ remove
+     & GroupKey(A, gid, %1 %+ %1 %+ %1, k) @ remove
+     ==> not (Ex #learn. K(k) @ learn)
+       | (Ex #revState. RevState(A, gid, %1 %+ %1 %+ %1) @ revState)
+       | (Ex e #revState. RevState(C, gid, e) @ revState)
+       | (Ex e #revState. RevState(D, gid, e) @ revState)"
+
+/* there is a trace where only B's epoch-1 state leaks and the
+   adversary gets the epoch-1 key. backs removal_security: B really had
+   the old key, so the removal is what protects epoch 2 */
+lemma control_removed_member_had_key: exists-trace
+  "Ex A B C D gid content GC es k #setup #learn #revState #remove.
+       Setup(gid, A, B, C, D) @ setup & GroupKey(B, gid, %1 %+ %1, k) @ setup
+     & K(k) @ learn
+     & Removed(A, gid, B, content, GC, es) @ remove
+     & RevState(B, gid, %1 %+ %1) @ revState
+     /* minimality: B's epoch-1 state is the only compromise */
+     & (All Y g e #reveal. RevState(Y, g, e) @ reveal ==> #reveal = #revState)
+     & not (Ex X #revSig. RevSig(X) @ revSig)
+     /* search bound: one group only */
+     & (All g1 g2 A1 A2 B1 B2 C1 C2 D1 D2 #setup1 #setup2.
+            Setup(g1, A1, B1, C1, D1) @ setup1 & Setup(g2, A2, B2, C2, D2) @ setup2
+            ==> #setup1 = #setup2)"
+
+/* there is a trace where only C's epoch-1 state leaks and the
+   adversary gets ps and A's epoch-2 key: C's old leaf key opens ctC,
+   and init1 is in the same state. backs C's excuse in
+   path_secret_secrecy, tree_invariant_root and removal_security. D is
+   symmetric */
+lemma control_copath_leaf_reveal: exists-trace
+  "Ex A B C D gid content GC es k i1 ps #setup #remove #learnPs #learnK #revState.
+       Setup(gid, A, B, C, D) @ setup
+     & Removed(A, gid, B, content, GC, es) @ remove
+     & GroupKey(A, gid, %1 %+ %1 %+ %1, k) @ remove
+     & PathSecrets(A, gid, i1, ps) @ remove
+     & K(ps) @ learnPs & K(k) @ learnK
+     & RevState(C, gid, %1 %+ %1) @ revState
+     /* minimality: C's epoch-1 state is the only compromise */
+     & (All Y g e #reveal. RevState(Y, g, e) @ reveal ==> #reveal = #revState)
+     & not (Ex X #revSig. RevSig(X) @ revSig)
+     /* search bound: one group only */
+     & (All g1 g2 A1 A2 B1 B2 C1 C2 D1 D2 #setup1 #setup2.
+            Setup(g1, A1, B1, C1, D1) @ setup1 & Setup(g2, A2, B2, C2, D2) @ setup2
+            ==> #setup1 = #setup2)"
+
+/* if D rejects a commit from A that C accepts (the group splits on one
+   message), the adversary had A's signing key and some epoch-1 state
+   of this group: the key to sign, the state for init1 and so the tag.
+   that state can be the removed B's. says nothing about C rejecting
+   while D accepts, or about recovery (R18; 16.12) */
+lemma consistency_needs_insider [heuristic={forged_commit}]:
+  "All A C D gid content GC es #reject #process.
+       Rejected(D, gid, A, content) @ reject
+     & Processed(C, gid, A, content, GC, es) @ process
+     ==> (Ex #revSig. RevSig(A) @ revSig)
+       & (Ex Y #revState. RevState(Y, gid, %1 %+ %1) @ revState)"
+
+/* there is a trace where only A is compromised and C accepts while 
+   D rejects: A seals the right ps to C and a different one to D, for 
+   the same node Y. backs consistency_needs_insider: its two conditions 
+   are enough, not just needed (16.12) */
+lemma attack_fragmentation_same_node [heuristic={forged_commit}]: exists-trace
+  "Ex A B C D gid content GC es #setup #reject #process.
+       Setup(gid, A, B, C, D) @ setup
+     & Rejected(D, gid, A, content) @ reject
+     & Processed(C, gid, A, content, GC, es) @ process
+     /* minimality: every compromise is of A */
+     & (All Y g e #reveal. RevState(Y, g, e) @ reveal ==> Y = A)
+     & (All X #revSig. RevSig(X) @ revSig ==> X = A)
+     /* search bound: one group only */
+     & (All g1 g2 A1 A2 B1 B2 C1 C2 D1 D2 #setup1 #setup2.
+            Setup(g1, A1, B1, C1, D1) @ setup1 & Setup(g2, A2, B2, C2, D2) @ setup2
+            ==> #setup1 = #setup2)"
+
+end
